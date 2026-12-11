@@ -12,8 +12,9 @@ import { AnchorProvider, Wallet } from "@anchor-lang/core";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { Command } from "commander";
 import { createHash } from "crypto";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
+import { watchDeal } from "@latch-labs/checkout";
 import {
   BN,
   DeadlockRule,
@@ -34,11 +35,16 @@ program
   .option("-u, --url <rpc>", "RPC endpoint", "https://api.devnet.solana.com")
   .option("-k, --keypair <path>", "signer keypair file", `${homedir()}/.config/solana/id.json`);
 
-function client(): LatchClient {
+/**
+ * `readOnly` commands sign nothing, so they also run on a machine with no
+ * keypair file (a throwaway key stands in for the provider's wallet).
+ */
+function client(readOnly = false): LatchClient {
   const opts = program.opts();
-  const kp = Keypair.fromSecretKey(
-    Uint8Array.from(JSON.parse(readFileSync(opts.keypair, "utf8")))
-  );
+  const kp =
+    readOnly && !existsSync(opts.keypair)
+      ? Keypair.generate()
+      : Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(opts.keypair, "utf8"))));
   const provider = new AnchorProvider(
     new Connection(opts.url, "confirmed"),
     new Wallet(kp),
@@ -215,7 +221,7 @@ program
   .command("show <deal>")
   .description("Show a deal's on-chain state")
   .action(async (deal) => {
-    const c = client();
+    const c = client(true);
     const d = await c.fetchDeal(pk(deal));
     const a = d.account;
     console.log(`state:      ${d.state}`);
@@ -244,12 +250,72 @@ program
   .command("events <deal>")
   .description("Decode the full event history of a deal (paced for public RPC)")
   .action(async (deal) => {
-    const c = client();
+    const c = client(true);
     const history = await fetchEventHistory(c.program, c.connection, pk(deal));
     for (const e of history) {
       const when = e.blockTime ? new Date(e.blockTime * 1000).toISOString() : "?";
       console.log(`${String(e.data.seq ?? "?").padStart(3)}  ${when}  ${e.name}`);
     }
+  });
+
+program
+  .command("watch <deal>")
+  .description("Stream a deal's state changes and milestone releases until it completes or is cancelled")
+  .option("--interval <secs>", "seconds between polls", "10")
+  .option("--json", "print one JSON object per line instead of text")
+  .action(async (deal, o) => {
+    const c = client(true);
+    const address = pk(deal);
+    const intervalSecs = Number(o.interval);
+    if (!(intervalSecs >= 1)) throw new Error("--interval must be a number of seconds, 1 or more");
+    // The watcher treats every fetch error as transient and keeps polling, so
+    // check the address once up front: a typo should fail, not hang.
+    await c.fetchDeal(address);
+
+    // Milestones already announced as released (the first line is a snapshot
+    // of the deal as found, not a report of releases that happened earlier).
+    let seen: Set<number> | null = null;
+    watchDeal(
+      c,
+      address,
+      (e) => {
+        const a = e.account;
+        const releasedIdx: number[] = [];
+        for (let i = 0; i < a.numMilestones; i++) if (a.milestones[i].released) releasedIdx.push(i);
+        const fresh = seen === null ? [] : releasedIdx.filter((i) => !seen!.has(i));
+        seen = new Set(releasedIdx);
+        const time = new Date().toISOString();
+        if (o.json) {
+          console.log(
+            JSON.stringify({
+              time,
+              deal: address.toBase58(),
+              state: e.state,
+              previousState: e.previousState,
+              milestonesReleased: releasedIdx,
+              newlyReleased: fresh,
+              releasedTotal: e.releasedTotal.toString(),
+              totalAmount: a.totalAmount.toString(),
+            })
+          );
+          return;
+        }
+        const transition =
+          e.previousState && e.previousState !== e.state ? `${e.previousState} -> ${e.state}` : e.state;
+        const releases = fresh.map((i) => `milestone ${i} released`).join(", ");
+        console.log(
+          [
+            time,
+            transition,
+            releases,
+            `paid out ${e.releasedTotal} / ${a.totalAmount} (${releasedIdx.length}/${a.numMilestones} milestones)`,
+          ]
+            .filter(Boolean)
+            .join("  ")
+        );
+      },
+      { intervalMs: intervalSecs * 1000 }
+    );
   });
 
 program.parseAsync().catch((e) => {

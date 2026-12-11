@@ -33,7 +33,35 @@ latch release <DEAL> 0 --to <SELLER_TOKEN_ACCOUNT>   # anyone can crank
 
 latch show <DEAL>                      # decoded on-chain state
 latch events <DEAL>                    # full decoded event history
+latch watch <DEAL>                     # follow the deal until it settles
 ```
+
+## Watching a deal
+
+`latch watch <DEAL>` polls the deal and prints one line each time its state
+changes or a milestone is released. It exits on its own once the deal is
+Completed or Cancelled.
+
+```text
+$ latch watch <DEAL> --interval 1
+2026-12-11T21:53:32.281Z  Draft  paid out 0 / 1000000000 (0/2 milestones)
+2026-12-11T21:53:40.311Z  Draft -> Signed  paid out 0 / 1000000000 (0/2 milestones)
+2026-12-11T21:53:44.323Z  Signed -> Funded  paid out 0 / 1000000000 (0/2 milestones)
+2026-12-11T21:53:52.346Z  Funded -> Active  paid out 0 / 1000000000 (0/2 milestones)
+2026-12-11T21:54:03.376Z  Active  milestone 0 released  paid out 600000000 / 1000000000 (1/2 milestones)
+2026-12-11T21:54:15.409Z  Active -> Completed  milestone 1 released  paid out 1000000000 / 1000000000 (2/2 milestones)
+```
+
+The first line is the deal as found. Times are when the watcher saw the
+change (it polls every `--interval` seconds, default 10), not block times;
+use `latch events` for the on-chain record. `--json` prints one JSON object
+per line for piping into other tools:
+
+```sh
+latch watch <DEAL> --json | jq -r 'select(.state == "Active") | .deal'
+```
+
+`show`, `events` and `watch` only read, so they run without a keypair file.
 
 Disputes and recovery:
 
